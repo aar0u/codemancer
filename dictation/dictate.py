@@ -3,49 +3,60 @@
 # requires-python = ">=3.10"
 # dependencies = ["sherpa-onnx", "sounddevice", "numpy"]
 # ///
-"""SenseVoice dictation — run ad-hoc in a terminal. See README.md for the why.
-
-Push-to-talk is driven by the compositor: Hyprland binds run `toggle.py start|stop <source>`,
-which talks to the Unix socket below. No /dev/input or /dev/uinput access is needed.
-"""
+"""Push-to-talk dictation daemon for Hyprland and macOS."""
 import fcntl
 import io
 import json
 import os
+import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
-import urllib.parse
 import urllib.request
 import wave
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 import sherpa_onnx
 import sounddevice as sd
 
+from toggle import SOCK_PATH
+
+IS_MACOS = sys.platform == "darwin"
 MODEL_ROOT = Path(os.environ.get("SENSEVOICE_MODEL_DIR", str(Path.home() / ".local/share/sensevoice")))
-MODEL_NAME = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
-MODEL_URL = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{MODEL_NAME}.tar.bz2"
-MODEL_DIR = MODEL_ROOT / MODEL_NAME
+MODEL_NAME = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
+LEGACY_MODEL_NAME = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+MODEL_ARCHIVE = f"{MODEL_NAME}.tar.bz2"
+MODEL_URL = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{MODEL_ARCHIVE}"
+MODEL_FILES = ("tokens.txt", "model.int8.onnx")
 SAMPLE_RATE = 16000
-SILENCE_RMS_THRESHOLD = 0.01  # below this, treat the recording as silence (mic bump, accidental press)
-MIN_SPEECH_DURATION = 0.15  # seconds; shorter is almost certainly a key-click, not real speech
-SOCK_PATH = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "dictate.sock"
-CLIPBOARD_RESTORE_DELAY = 0.5  # seconds
+SILENCE_RMS_THRESHOLD = 0.01
+MIN_SPEECH_DURATION = 0.15
+CLIPBOARD_RESTORE_DELAY = 0.5
+CLIPBOARD_PROBE_TIMEOUT = 0.2
 DEFAULT_API_BASE = "https://api.groq.com/openai/v1"
 DEFAULT_API_MODEL = "whisper-large-v3-turbo"
 DEFAULT_API_LANGUAGE = "auto"
 
 
 def log(msg: str) -> None:
+    if IS_MACOS:
+        timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        msg = f"{timestamp} [backend {os.getpid()}] {msg}"
     print(msg, file=sys.stderr, flush=True)
 
 
 def notify(msg: str, title: str = "Dictate", timeout_ms: int = 2000, tag: str | None = None) -> None:
+    if IS_MACOS:
+        if msg.strip():
+            log(f"[{title}] {msg}")
+        return
     args = ["notify-send", "-t", str(timeout_ms), title, msg]
     if tag:
         args += ["-h", f"string:x-canonical-private-synchronous:{tag}"]
@@ -73,14 +84,17 @@ def _wl_copy(data: bytes, *, primary: bool, mime: str | None = None) -> subproce
     )
 
 
-def _wl_paste(*, primary: bool, mime: str | None = None) -> bytes | None:
+def _wl_paste(*, primary: bool, mime: str | None = None, timeout: float | None = None) -> bytes | None:
     args = ["wl-paste"]
     if primary:
         args.append("--primary")
     if mime:
         args += ["--type", mime]
     args.append("-n")
-    result = _timed_run(" ".join(args), args, capture_output=True, check=False)
+    try:
+        result = _timed_run(" ".join(args), args, capture_output=True, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
     return result.stdout if result.returncode == 0 else None
 
 
@@ -136,65 +150,115 @@ def _type_text_clipboard(text: str) -> None:
     bind Shift+Insert to PRIMARY (the mouse-selection buffer) rather than
     CLIPBOARD, a separate buffer wl-copy doesn't touch by default.
     """
-    old_clip = _backup_selection(primary=False)
-    old_primary = _backup_selection(primary=True)
-
-    copy = _wl_copy(text.encode(), primary=False)
-    _wl_copy(text.encode(), primary=True)
-    if copy.returncode != 0:
-        log(f"[wl-copy] exited {copy.returncode}")
-        return
-    time.sleep(0.05)
-
-    paste = _timed_run(
-        "wtype (Shift+Insert)",
-        ["wtype", "-M", "shift", "-k", "Insert", "-m", "shift"],
-        capture_output=True,
-        check=False,
-    )
-    if paste.returncode != 0:
-        log(f"[wtype] exited {paste.returncode}: {paste.stderr.decode(errors='replace').strip()}")
-    else:
-        log("[type] pasted via wtype (Shift+Insert)")
-
-    if old_clip is not None or old_primary is not None:
-        time.sleep(CLIPBOARD_RESTORE_DELAY)
-        if old_clip is not None:
-            _wl_copy(old_clip[0], primary=False, mime=old_clip[1])
-        if old_primary is not None:
-            _wl_copy(old_primary[0], primary=True, mime=old_primary[1])
+    data = text.encode()
+    saved = {primary: _backup_selection(primary=primary) for primary in (False, True)}
+    changed = []
+    paste_sent = False
+    try:
+        for primary in saved:
+            result = _wl_copy(data, primary=primary)
+            if result.returncode == 0:
+                changed.append(primary)
+            elif not primary:
+                log(f"[wl-copy] exited {result.returncode}")
+                return
+        time.sleep(0.05)
+        paste = _timed_run(
+            "wtype (Shift+Insert)",
+            ["wtype", "-M", "shift", "-k", "Insert", "-m", "shift"],
+            capture_output=True,
+            check=False,
+        )
+        paste_sent = paste.returncode == 0
+        if not paste_sent:
+            log(f"[wtype] exited {paste.returncode}: {paste.stderr.decode(errors='replace').strip()}")
+    finally:
+        if paste_sent and any(saved[primary] is not None for primary in changed):
+            time.sleep(CLIPBOARD_RESTORE_DELAY)
+        for primary in changed:
+            snapshot = saved[primary]
+            # Wayland has no atomic compare-and-restore operation for a selection.
+            if snapshot is None or _wl_paste(primary=primary, timeout=CLIPBOARD_PROBE_TIMEOUT) != data:
+                continue
+            previous, mime = snapshot
+            _wl_copy(previous, primary=primary, mime=mime)
 
 
 def type_text(text: str) -> None:
-    """Inject text into the active window.
+    if not _commit_fcitx(text):
+        _type_text_clipboard(text)
 
-    Tries native Fcitx5 commit (zero clipboard contamination) first;
-    falls back to clipboard + Shift+Insert if unavailable or inactive.
-    """
-    if _commit_fcitx(text):
+
+def download_model(archive: Path) -> None:
+    if aria2 := shutil.which("aria2c"):
+        partial = MODEL_ROOT / f"{MODEL_ARCHIVE}.part"
+        log("[model] downloading SenseVoice int8 (~163 MB) with up to 16 connections...")
+        subprocess.run(
+            [aria2, "--no-conf", "--split=16", "--max-connection-per-server=16", "--min-split-size=1M",
+             "--continue=true", "--auto-file-renaming=false", "--connect-timeout=15", "--timeout=30",
+             "--max-tries=4", "--retry-wait=2", "--auto-save-interval=5",
+             "--dir", str(partial.parent), "--out", partial.name, MODEL_URL],
+            check=True, timeout=1800,
+        )
+        partial.replace(archive)
         return
 
-    _type_text_clipboard(text)
+    log("[model] downloading SenseVoice int8 (~163 MB) with curl; install aria2 for parallel downloads")
+    subprocess.run(
+        ["curl", "--fail", "--location", "--retry", "3", "--retry-all-errors",
+         "--connect-timeout", "15", "--speed-limit", "1", "--speed-time", "30",
+         "--max-time", "900", "--retry-max-time", "900", "--output", str(archive), MODEL_URL],
+        check=True, timeout=900,
+    )
 
 
-def ensure_model() -> None:
-    if (MODEL_DIR / "model.int8.onnx").exists():
-        return
-    log(f"[model] not found at {MODEL_DIR}, downloading (~230MB)...")
+def ensure_model() -> Path:
+    model_dir = MODEL_ROOT / MODEL_NAME
+    for candidate in (model_dir, MODEL_ROOT / LEGACY_MODEL_NAME):
+        if all((candidate / name).is_file() for name in MODEL_FILES):
+            return candidate
+
     MODEL_ROOT.mkdir(parents=True, exist_ok=True)
-    archive = MODEL_ROOT / f"{MODEL_NAME}.tar.bz2"
-    urllib.request.urlretrieve(MODEL_URL, archive)
-    with tarfile.open(archive) as tar:
-        tar.extractall(MODEL_ROOT, filter="data")
-    archive.unlink()
-    log(f"[model] extracted to {MODEL_DIR}")
+    cached_archive = MODEL_ROOT / MODEL_ARCHIVE
+    with tempfile.TemporaryDirectory(dir=MODEL_ROOT) as staging:
+        stage = Path(staging)
+        archive = cached_archive
+        if not archive.is_file():
+            archive = stage / cached_archive.name
+            try:
+                download_model(archive)
+            except (OSError, subprocess.SubprocessError) as exc:
+                sys.exit(f"Model download failed ({exc}). Retry, or download {MODEL_URL}\n"
+                         f"to {cached_archive}, then restart Dictate.")
+        try:
+            pending = {f"{MODEL_NAME}/{name}": name for name in MODEL_FILES}
+            with tarfile.open(archive, "r|bz2") as tar:
+                for member in tar:
+                    if (name := pending.pop(member.name, None)) is None:
+                        continue
+                    if not member.isfile() or member.size == 0:
+                        raise tarfile.TarError(f"expected a nonempty regular file: {name}")
+                    with tar.extractfile(member) as source, (stage / name).open("wb") as target:
+                        shutil.copyfileobj(source, target)
+                    if not pending:
+                        break
+            if pending:
+                raise tarfile.TarError(f"missing {', '.join(pending.values())}")
+        except (tarfile.TarError, OSError, EOFError, KeyError) as exc:
+            sys.exit(f"Could not extract the SenseVoice model ({exc}). Replace {cached_archive} "
+                     f"with a complete download from {MODEL_URL}, then restart Dictate.")
+        model_dir.mkdir(exist_ok=True)
+        for name in MODEL_FILES:
+            (stage / name).replace(model_dir / name)
+    log(f"[model] extracted to {model_dir}")
+    return model_dir
 
 
 def build_recognizer() -> sherpa_onnx.OfflineRecognizer:
-    ensure_model()
+    model_dir = ensure_model()
     return sherpa_onnx.OfflineRecognizer.from_sense_voice(
-        model=str(MODEL_DIR / "model.int8.onnx"),
-        tokens=str(MODEL_DIR / "tokens.txt"),
+        model=str(model_dir / "model.int8.onnx"),
+        tokens=str(model_dir / "tokens.txt"),
         num_threads=4,
         use_itn=True,
         language="auto",
@@ -280,7 +344,7 @@ def transcribe_local(recognizer: sherpa_onnx.OfflineRecognizer, samples: np.ndar
 
 class Dictation:
     def __init__(self) -> None:
-        self.api_key = (
+        self.api_key = None if IS_MACOS else (
             os.environ.get("DICTATE_API_KEY")
             or os.environ.get("OPENAI_API_KEY")
             or os.environ.get("GROQ_API_KEY")
@@ -292,7 +356,7 @@ class Dictation:
         self.frames: list[np.ndarray] = []
         self.stream: sd.InputStream | None = None
         self.lock = threading.Lock()
-        self.finish_lock = threading.Lock()  # serializes _finish() across overlapping sessions
+        self.finish_lock = threading.Lock()
         self.active_source: str | None = None
 
         if self.api_key:
@@ -309,87 +373,107 @@ class Dictation:
                 return
             self.frames = []
             self.active_source = source
+            if IS_MACOS:
+                log("[audio] opening input stream")
             self.stream = sd.InputStream(
                 samplerate=SAMPLE_RATE,
                 channels=1,
                 dtype="float32",
                 callback=self._callback,
             )
+            if IS_MACOS:
+                log("[audio] starting input stream")
             self.stream.start()
-            notify("🎙️ 正在聆听…", tag="dictate_status", timeout_ms=5000)
+            if not IS_MACOS:
+                notify("🎙️ 正在聆听…", tag="dictate_status", timeout_ms=5000)
 
-    def stop(self, source: str = "socket") -> None:
-        # Only the source that started a recording may stop it — otherwise
-        # e.g. brushing the keyboard hotkey while holding the mouse one
-        # would cut the mouse-triggered recording short.
+    def stop(self, source: str = "socket", reply: socket.socket | None = None, *, discard: bool = False) -> None:
+        # Releasing a different hotkey must not stop the active recording.
         with self.lock:
             if self.stream is None or self.active_source != source:
                 return
+            if IS_MACOS:
+                log("[audio] stopping input stream")
             self.stream.stop()
+            if IS_MACOS:
+                log("[audio] closing input stream")
             self.stream.close()
             self.stream = None
             self.active_source = None
             frames = self.frames
             self.frames = []
 
-        # Runs off the socket thread so it can accept the next hotkey immediately
-        # instead of blocking on ASR/paste.
-        threading.Thread(target=self._finish, args=(frames,), daemon=True).start()
+        if discard:
+            return
+        threading.Thread(
+            target=self._deliver, args=(frames, reply.dup() if reply is not None else None), daemon=True
+        ).start()
 
-    def _finish(self, frames: list[np.ndarray]) -> None:
-        # Serializes overlapping sessions so two clipboard/paste operations
-        # never interleave; only ever held by background _finish threads,
-        # never by the socket thread, so hotkeys keep responding immediately.
+    def _deliver(self, frames: list[np.ndarray], reply: socket.socket | None) -> None:
+        # Overlapping recordings must not interleave clipboard operations.
         with self.finish_lock:
-            samples = np.concatenate(frames)[:, 0] if frames else np.empty(0, dtype=np.float32)
-            duration = len(samples) / SAMPLE_RATE
-            peak = float(np.abs(samples).max()) if len(samples) else 0.0
-            rms = float(np.sqrt(np.mean(np.square(samples)))) if len(samples) else 0.0
-            log(f"[audio] captured {duration:.2f}s ({len(samples)} samples) peak={peak:.4f} rms={rms:.4f}")
+            try:
+                text = self._transcribe(frames)
+                if text and reply is not None:
+                    reply.settimeout(1)
+                    reply.sendall(text.encode())
+                elif text and not IS_MACOS:
+                    type_text(text)
+                    notify(" ", timeout_ms=1, tag="dictate_status")
+            except OSError as exc:
+                log(f"[delivery] {exc}")
+            finally:
+                if reply is not None:
+                    reply.close()
 
-            if len(samples) > 0 and peak == 0.0:
-                log("[audio] pure silence (all-zero) — reinitializing PortAudio device table")
+    def _transcribe(self, frames: list[np.ndarray]) -> str:
+        samples = np.concatenate(frames)[:, 0] if frames else np.empty(0, dtype=np.float32)
+        duration = len(samples) / SAMPLE_RATE
+        peak = float(np.abs(samples).max()) if len(samples) else 0.0
+        rms = float(np.sqrt(np.mean(np.square(samples)))) if len(samples) else 0.0
+        log(f"[audio] captured {duration:.2f}s ({len(samples)} samples) peak={peak:.4f} rms={rms:.4f}")
+
+        if len(samples) and peak == 0.0:
+            with self.lock:
+                if self.stream is not None:
+                    return ""
+                log("[audio] all-zero input; reinitializing PortAudio")
                 sd._terminate()
                 sd._initialize()
-                notify("音频设备已重置", tag="dictate_status", timeout_ms=2000)
-                return
+            notify("音频设备已重置", tag="dictate_status", timeout_ms=2000)
+            return ""
 
-            if duration < MIN_SPEECH_DURATION or rms < SILENCE_RMS_THRESHOLD:
-                log("[audio] too short or below silence threshold, skipping decode")
-                notify("未检测到语音", tag="dictate_status", timeout_ms=1200)
-                return
+        if duration < MIN_SPEECH_DURATION or rms < SILENCE_RMS_THRESHOLD:
+            log("[audio] too short or below silence threshold, skipping decode")
+            notify("未检测到语音", tag="dictate_status", timeout_ms=1200)
+            return ""
 
+        progress_timer = None
+        if not IS_MACOS:
             progress_timer = threading.Timer(
-                0.4,
-                lambda: notify("正在识别…", timeout_ms=1000, tag="dictate_status"),
+                0.4, lambda: notify("正在识别…", timeout_ms=1000, tag="dictate_status")
             )
             progress_timer.start()
 
-            text = ""
-            start = time.monotonic()
-            try:
-                if self.api_key:
-                    text = transcribe_api(
-                        samples,
-                        self.api_key,
-                        self.api_base,
-                        self.api_model,
-                        language=self.api_language,
-                    )
-                    if text:
-                        log(f"[asr] cloud API took {time.monotonic() - start:.3f}s: {text!r}")
-                else:
-                    text = transcribe_local(self.recognizer, samples)
-                    if text:
-                        log(f"[asr] local sensevoice took {time.monotonic() - start:.3f}s: {text!r}")
-            finally:
+        start = time.monotonic()
+        try:
+            if self.api_key:
+                text = transcribe_api(
+                    samples,
+                    self.api_key,
+                    self.api_base,
+                    self.api_model,
+                    language=self.api_language,
+                )
+            else:
+                text = transcribe_local(self.recognizer, samples)
+            if text:
+                detail = "" if IS_MACOS else f": {text!r}"
+                log(f"[asr] took {time.monotonic() - start:.3f}s{detail}")
+            return text
+        finally:
+            if progress_timer is not None:
                 progress_timer.cancel()
-
-            if not text:
-                return
-
-            type_text(text)
-            notify(" ", timeout_ms=1, tag="dictate_status")
 
     def toggle(self) -> None:
         if self.stream is None:
@@ -399,7 +483,7 @@ class Dictation:
 
 
 def _run_socket_server(dictation: Dictation) -> None:
-    """Accepts `start <source>`, `stop <source>` or `toggle` from toggle.py."""
+    """macOS ping returns the daemon PID; stop returns UTF-8 text. Both end at EOF."""
     SOCK_PATH.unlink(missing_ok=True)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(SOCK_PATH))
@@ -410,57 +494,104 @@ def _run_socket_server(dictation: Dictation) -> None:
         while True:
             conn, _ = server.accept()
             with conn:
-                parts = conn.recv(64).decode(errors="replace").split()
-            if not parts:  # a probe that connected and hung up must not toggle recording
-                continue
-            action = parts[0]
-            source = parts[1] if len(parts) > 1 else "socket"
-            if action == "start":
-                dictation.start(source)
-            elif action == "stop":
-                dictation.stop(source)
-            elif action == "toggle":
-                dictation.toggle()
-            else:
-                log(f"[socket] unknown action {action!r}")
+                conn.settimeout(1)
+                try:
+                    with conn.makefile("rb") as reader:
+                        parts = reader.readline(64).decode(errors="replace").split()
+                except OSError:
+                    continue
+                if not parts:
+                    continue
+                action = parts[0]
+                source = parts[1] if len(parts) > 1 else "socket"
+                if IS_MACOS and source != "mac":
+                    continue
+                if action == "start":
+                    dictation.start(source)
+                elif action == "stop":
+                    dictation.stop(source, reply=conn if IS_MACOS else None)
+                elif action == "cancel" and IS_MACOS:
+                    dictation.stop(source, discard=True)
+                elif action == "ping" and IS_MACOS:
+                    try:
+                        conn.sendall(str(os.getpid()).encode("ascii"))
+                    except OSError:
+                        continue
+                elif action == "toggle" and not IS_MACOS:
+                    dictation.toggle()
+                else:
+                    log(f"[socket] unknown action {action!r}")
     finally:
         SOCK_PATH.unlink(missing_ok=True)
 
 
+def _acquire_lock(path: Path) -> int:
+    # The Linux fallback can put this lock in a shared /tmp directory.
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise OSError("lock file must be a regular file owned by the current user")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _check_portaudio_library() -> None:
+    library = getattr(sd, "_libname", "")
+    requested = os.environ.get("DICTATE_PORTAUDIO_DIR")
+    if requested:
+        expected = Path(requested) / "libportaudio.dylib"
+        if not library or Path(library).resolve() != expected.resolve():
+            sys.exit(f"[audio] expected {expected}, but sounddevice loaded {library or 'an unknown library'}")
+    if library:
+        log(f"[audio] PortAudio library: {library}")
+
+
+def _watch_app(pid: int) -> None:
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            # CoreAudio can hang during cleanup; the OS releases the instance lock on exit.
+            os._exit(0)
+        time.sleep(1)
+
+
 def main() -> None:
-    # Single-instance mutual exclusion: prevent running two instances simultaneously
-    lock_file = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "dictate.lock"
-    lock_fd = open(lock_file, "w")
+    runtime_dir = SOCK_PATH.parent
+    if IS_MACOS:
+        runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = runtime_dir.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            sys.exit(f"Runtime directory must be owned by you and private (chmod 700): {runtime_dir}")
+    lock_file = runtime_dir / "dictate.lock"
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except (BlockingIOError, OSError):
-        log(f"[lock] 另一个 dictate 实例已经在运行中 (锁定文件: {lock_file})，退出。")
-        sys.exit(1)
+        lock_fd = _acquire_lock(lock_file)
+    except BlockingIOError:
+        sys.exit(f"[lock] 另一个 dictate 实例已经在运行中 (锁定文件: {lock_file})，退出。")
+    except OSError as exc:
+        sys.exit(f"[lock] {lock_file}: {exc}")
 
-    try:
-        log(f"[audio] default input device: {sd.query_devices(kind='input')}")
-    except Exception as e:  # PortAudio raises its own exception types
-        log(f"[audio] failed to query default input device: {e}")
+    with os.fdopen(lock_fd, "r+"):
+        if IS_MACOS:
+            _check_portaudio_library()
+            if owner := os.environ.get("DICTATE_OWNER_PID"):
+                if not owner.isascii() or not owner.isdecimal() or (pid := int(owner)) <= 1:
+                    sys.exit("[app] Invalid DICTATE_OWNER_PID")
+                threading.Thread(target=_watch_app, args=(pid,), daemon=True).start()
+        try:
+            log(f"[audio] default input device: {sd.query_devices(kind='input')}")
+        except Exception as e:  # PortAudio raises its own exception types
+            log(f"[audio] failed to query default input device: {e}")
 
-    dictation = Dictation()
-
-    if dictation.api_key:
-        host = urllib.parse.urlsplit(dictation.api_base).hostname or dictation.api_base
-        status_msg = f"模式: 云端 API ({host} / {dictation.api_model})\n触发: Hyprland 快捷键"
-    else:
-        status_msg = "模式: 本地离线 SenseVoice-Small\n触发: Hyprland 快捷键"
-    notify(status_msg, title="Dictate 语音输入已就绪", timeout_ms=3000)
-
-    log(f"ready, socket at {SOCK_PATH}")
-    log(
-        "env: WAYLAND_DISPLAY={!r} XDG_RUNTIME_DIR={!r} XDG_SESSION_TYPE={!r}".format(
-            os.environ.get("WAYLAND_DISPLAY"),
-            os.environ.get("XDG_RUNTIME_DIR"),
-            os.environ.get("XDG_SESSION_TYPE"),
-        )
-    )
-
-    _run_socket_server(dictation)
+        dictation = Dictation()
+        if not IS_MACOS:
+            mode = f"云端 API ({dictation.api_model})" if dictation.api_key else "本地离线 SenseVoice-Small"
+            notify(f"模式: {mode}\n触发: Hyprland 快捷键", title="Dictate 语音输入已就绪", timeout_ms=3000)
+        _run_socket_server(dictation)
 
 
 if __name__ == "__main__":

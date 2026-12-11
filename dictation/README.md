@@ -1,14 +1,32 @@
 # Dictation (SenseVoice-Small + sherpa-onnx)
 
-本地离线的 Push-to-Talk 语音输入，适用于 Linux (CachyOS + Hyprland / Wayland)。
-按住快捷键（右 Ctrl 或鼠标侧键）说话，松开即打字上屏。快捷键由 Hyprland 的 bind 触发，守护进程不读 `/dev/input`，也不写 `/dev/uinput`，用户不需要加入 `input` 组。
+本地离线的 Push-to-Talk 语音输入，支持 Linux (CachyOS + Hyprland / Wayland) 和 macOS。按住快捷键说话，松开即打字上屏。Linux 上由 Hyprland 触发，守护进程不读 `/dev/input`，也不写 `/dev/uinput`，用户不需要加入 `input` 组。
 
-## 架构
+## macOS
 
-- `dictate.py` —— 核心脚本。首次运行自动下载 SenseVoice-Small int8 ONNX 模型（到 `$SENSEVOICE_MODEL_DIR`，默认 `~/.local/share/sensevoice`）；监听 `$XDG_RUNTIME_DIR/dictate.sock`（权限 600），接收 `start <source>`、`stop <source>`、`toggle`；松开后整段音频一次性送入解码（CPU 推理仅 ~75ms）；文字优先走 fcitx5 D-Bus 提交，回退到 `wl-copy` + `wtype` (Shift+Insert)。
-- `toggle.py` —— 纯 stdlib 的轻量客户端，向 socket 发送上述指令，由 Hyprland bind 调用。
+需要 `uv` 和 Xcode Command Line Tools (`xcode-select --install`)。如果之前在 Terminal 启动过守护进程，先按 `Ctrl+C`，并退出旧版菜单栏程序。然后从仓库根目录安装：
 
-## 快捷键（`hypr/hyprland.lua`）
+```bash
+bash dictation/macos/install.sh
+```
+
+安装器会准备 Python 环境并打开 `~/Applications/Dictate.app`。此后直接从 Finder 打开即可，退出应用会停止后台识别。移动仓库或遇到 Python 无法启动时，重新运行安装器。使用自定义模型目录时，安装前设置 `SENSEVOICE_MODEL_DIR`。
+
+如果 PyPI 下载超时，安装 `aria2c` 后运行 `python3 dictation/macos/fetch-wheels.py FILE.whl`，传入报错中的文件名，再重跑安装器。
+
+1. 首次启动时允许使用麦克风。从菜单选择 `Request Accessibility Access`，在「隐私与安全性 → 辅助功能」中允许 Dictate。重新安装后可能需要重新授权。无需「输入监控」。
+2. 在「键盘」设置中把单按 `Fn/🌐` 的动作设为「不执行任何操作」。授权后可在菜单重试 `Enable Fn`。如果系统设置已允许 Dictate，但悬停仍提示授权或 `Fn` 不可用，请退出并重开 Dictate，不用重复授权。
+3. 按住 `Fn` 说话，松开上屏。检测到 `Fn` 组合键时会丢弃录音，不拦截按键。可在菜单关闭 `Fn`，改用 `Option+Space`；显示 `⌥Space unavailable` 时，检查 Raycast 等应用是否占用。
+
+菜单栏橙点表示录音、蓝点表示处理、红点表示出错。切换应用导致取消上屏，或复制了新内容导致跳过剪贴板恢复，只记日志，不亮红点。悬停可看状态。`Restart Recognition` 可以恢复卡住的后台，但不能防止音频库再次死锁。`Open Log` 会打开 `~/Library/Logs/Dictate.log`，其中包含带时间的菜单栏报警、录音和上屏事件，不含转写文字或剪贴板内容。
+
+macOS 只使用本地 SenseVoice，忽略云端 API 密钥，不记录转写。切换应用会取消上屏。剪贴板会暂存听写文字约半秒，剪贴板历史工具可能保留它。需要随登录启动时，在系统「登录项」中添加 Dictate。
+
+安装器打包含 [#1175](https://github.com/PortAudio/portaudio/pull/1175) 修复的 PortAudio，不需要 Homebrew。若要跳过源码下载，把 `DICTATE_PORTAUDIO_SOURCE` 指向包含 `1ca0eeedb678` 的本地 Git 仓库。启动日志会显示实际加载的库。
+
+## Linux
+
+### 快捷键（`hypr/hyprland.lua`）
 
 按下发 `start`，松开发 `stop`。`source` 区分来源，只有启动录音的来源才能停止它。`non_consuming` 让右 Ctrl 仍可正常用作 Ctrl；右 Ctrl 的松开事件需要 `ignore_mods`，否则不触发。
 
@@ -20,46 +38,13 @@ hl.bind("mouse:276", hl.dsp.exec_cmd(dictate .. " start mouse"), { non_consuming
 hl.bind("mouse:276", hl.dsp.exec_cmd(dictate .. " stop mouse"),  { non_consuming = true, release = true })
 ```
 
-## 使用方式
+### 运行
 
-### 方式一：Ad-hoc 独立运行（前台调试 / 免安装）
+从仓库根目录运行 `bash dictation/install.sh` 安装并启动 systemd 用户服务。如果仓库不在 `/mnt/storage/dev/codemancer`，先更新 `dictation/dictate.service` 的 `ExecStart` 和上方快捷键示例中的路径。用 `journalctl --user -u dictate -f` 查看日志。`bash dictation/uninstall.sh` 会移除用户服务和 Dictate 的模型缓存，保留同目录的其他文件。
 
-直接在终端前台启动，实时打印录音、推理耗时与文字结果，`Ctrl+C` 随时退出：
+调试时可运行 `uv run --script dictation/dictate.py`，并用 `python3 dictation/toggle.py` 触发或停止录音。已有用户服务在运行时，先执行 `systemctl --user stop dictate`。
 
-```bash
-# 1. 基础本地离线运行（初次运行自动拉取模型并就绪）
-./dictate.py
-# 或使用 uv：
-uv run dictate.py
-
-# 2. 临时搭配云端 API 测试
-DICTATE_API_KEY="gsk_xxxxxxxxxxxx" uv run dictate.py
-
-# 3. 另开终端手动触发一次录音/停止
-python3 toggle.py
-```
-
----
-
-### 方式二：常驻后台（Systemd 用户服务）
-
-适合日常长期使用，开机随桌面环境自启：
-
-```bash
-# 一键安装依赖并注册启动 systemd 服务
-bash install.sh
-
-# 查看实时运行日志
-journalctl --user -u dictate -f
-
-# 重启服务
-systemctl --user restart dictate
-
-# 完全卸载（清理模型、移除 service）
-bash uninstall.sh
-```
-
-长期常驻使用时，推荐直接写入用户配置环境文件 `~/.config/dictate/env`（权限已锁 600，不进 git 仓库，安全省心）：
+默认本地识别。若要使用云端 ASR，在权限为 `600` 的 `~/.config/dictate/env` 中配置密钥和可选参数，然后重启服务：
 
 ```bash
 mkdir -p ~/.config/dictate
@@ -73,31 +58,14 @@ chmod 600 ~/.config/dictate/env
 systemctl --user restart dictate
 ```
 
-所有可用配置项及默认值：
+Linux 也会从 `OPENAI_API_KEY` 或 `GROQ_API_KEY` 读取密钥。云端请求失败会提示错误，不会自动改走本地识别。
 
-```bash
-# 云端 ASR API 配置（可选，标准 OpenAI 协议，配置 API Key 即自动启用）
-DICTATE_API_KEY=gsk_xxxxxxxxxxxx                 # 或标准 OPENAI_API_KEY / GROQ_API_KEY
-DICTATE_API_BASE=https://api.groq.com/openai/v1   # 默认 Groq；可换硅基流动、官方 OpenAI 或自建服务
-DICTATE_API_MODEL=whisper-large-v3-turbo          # 默认模型
-```
+Linux 优先用 [Fcitx5 插件](fcitx5-commit/README.md) 走会话 D-Bus，直接把文字提交到光标位置。插件不可用或没有输入焦点时，用 `wl-copy` 和 `wtype` 模拟 `Shift+Insert`，仅在剪贴板仍是听写内容时恢复备份。
 
-- **引擎工作模式**：
-  - **云端模式**（配置了 API Key）：每次说话请求云端 GPU/LPU，~150ms 极速返回满血 Whisper 识别结果。**若网络故障或 API 报错，直接弹窗报错提示，不隐式回退**，确保异常被明确感知。
-  - **离线模式**（未配置 API Key）：启动时自动加载本地 SenseVoice-Small int8 模型，断网也能 70ms 瞬出。
-- **文字注入自适应**：优先走 `fcitx5-commit` 原生 D-Bus 直出（零剪贴板污染）；若输入框无焦点或插件未就绪，自动回退到 `wl-copy` + `wtype` (Shift+Insert)。
+## 下载模型
 
-## 关键技术选型依据
+首次运行会下载 SenseVoice int8（约 163 MB）。下载慢时可安装 `aria2`（macOS：`brew install aria2`；Arch Linux：`sudo pacman -S aria2`），再重启以使用并行下载和续传。`curl` 的下载进度不能迁移。
 
-### 1. 为什么用整段解码，不用 VAD 分段
-Push-to-Talk 按键本身就是最精准的语音起止边界。早期尝试过 Silero VAD 停顿切分，但切片拼缝逻辑复杂且易吞字；改用整句直送 SenseVoice（原生支持 30s 长句）后识别更准、延迟更低。
+无法访问 GitHub 时，把完整的 [模型包](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2) 放到 `$SENSEVOICE_MODEL_DIR`（默认 `~/.local/share/sensevoice`），不用手动解压。已有的旧版 int8 模型会直接复用。
 
-### 2. 为什么不加本地 LLM 纠错层
-实测过使用 Qwen2.5-0.5B 与 1.5B 做文本后处理纠错：
-- **0.5B** 无法严格遵循最小编辑原则，倾向过度改写、篡改术语甚至造谣；
-- **1.5B** 纠错能力虽有提升，但出现新的恶性缺陷——极易将中英混说整句误翻成纯英文；
-- CPU 延迟由 70ms 激增至 0.8~1.6s，彻底破坏听写“即说即出”的流畅度。因此维持纯 ASR 直出。
-
-### 3. 文字注入方式：Fcitx5 原生提交优先，剪贴板保底
-- **Fcitx5 原生提交（推荐，彻底告别剪贴板）**：仓库内自带源码，执行 `./fcitx5-commit/build.sh` 即可一键编译安装到系统。`dictate.py` 会直接通过系统 D-Bus (`busctl`) 将文字交给 Fcitx5 的 `commitString` 在光标处微秒级原子上屏，完全不触碰系统剪贴板、零竞态。
-- **剪贴板 + Shift+Insert（无感保底）**：若未检测到 Fcitx5 commit 接口，自动回退到 `wl-copy` + `wtype`（Wayland virtual-keyboard 协议）模拟 Shift+Insert，并在粘贴后自动还原剪贴板内容。不用 `ydotool`：它写 `/dev/uinput`，需要 `input` 组权限，而且沙箱里的程序拿到同样权限就能往系统里注入按键。
+运行无麦克风的回归检查：`python3 dictation/test_macos_socket.py`。

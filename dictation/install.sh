@@ -3,13 +3,22 @@
 # Run manually on the CachyOS host (not in a container): bash install.sh
 set -euo pipefail
 
+if [[ $(uname -s) != Linux ]]; then
+  echo 'Linux only. On macOS, run: bash dictation/macos/install.sh' >&2
+  exit 1
+fi
+if ! command -v pacman >/dev/null || ! command -v systemctl >/dev/null; then
+  echo 'This installer requires an Arch-based Linux system with pacman and systemd.' >&2
+  exit 1
+fi
+
 DICT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "==> Installing system packages (pacman)"
 sudo pacman -S --needed --noconfirm \
   pipewire pipewire-pulse pipewire-alsa \
   wtype wl-clipboard \
-  portaudio
+  curl portaudio
 
 if command -v fcitx5 &>/dev/null && [ -d "$DICT_DIR/fcitx5-commit" ]; then
   echo "==> Building and installing fcitx5-commit addon (native D-Bus text injection)"
@@ -47,7 +56,7 @@ Daemon is managed via systemd user service:
   - Restart      : systemctl --user restart dictate
 
 First run resolves/downloads its uv dependencies (sherpa-onnx, sounddevice,
-numpy) AND the SenseVoice-Small int8 model (~230MB, to
+numpy) AND the SenseVoice-Small int8 model (~163 MB, to
 \${SENSEVOICE_MODEL_DIR:-~/.local/share/sensevoice}) — give it a minute
 before testing.
 

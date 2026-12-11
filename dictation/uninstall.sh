@@ -1,23 +1,9 @@
 #!/usr/bin/env bash
-# Undo install.sh's unambiguous, ours-only changes (the downloaded model
-# and a leftover socket file, if any). Does NOT touch system packages, which
-# are shared with other software, so this only prints the command for those
-# and leaves the decision to you.
 set -euo pipefail
 
-MODEL_DIR="${SENSEVOICE_MODEL_DIR:-$HOME/.local/share/sensevoice}"
-SOCK_PATH="${XDG_RUNTIME_DIR:-/tmp}/dictate.sock"
-
-if [[ -d "$MODEL_DIR" ]]; then
-  echo "==> Removing $MODEL_DIR"
-  rm -rf "$MODEL_DIR"
-else
-  echo "==> $MODEL_DIR not present, nothing to remove."
-fi
-
-if [[ -S "$SOCK_PATH" ]]; then
-  echo "==> Removing leftover socket $SOCK_PATH"
-  rm -f "$SOCK_PATH"
+if [[ $(uname -s) != Linux ]]; then
+  echo 'This uninstaller is for the Linux service only.' >&2
+  exit 1
 fi
 
 SERVICE_FILE="$HOME/.config/systemd/user/dictate.service"
@@ -26,6 +12,16 @@ if [[ -f "$SERVICE_FILE" ]]; then
   systemctl --user disable --now dictate.service 2>/dev/null || true
   rm -f "$SERVICE_FILE"
   systemctl --user daemon-reload
+fi
+
+MODEL_ROOT="${SENSEVOICE_MODEL_DIR:-$HOME/.local/share/sensevoice}"
+for name in sherpa-onnx-sense-voice-zh-en-ja-ko-yue-{int8-,}2024-07-17; do
+  rm -rf -- "$MODEL_ROOT/$name"
+  rm -f -- "$MODEL_ROOT/$name.tar.bz2"{,.part,.part.aria2}
+done
+SOCK_PATH="${XDG_RUNTIME_DIR:-/tmp}/dictate.sock"
+if [[ -S "$SOCK_PATH" ]]; then
+  rm -f -- "$SOCK_PATH"
 fi
 
 if [[ -f "/usr/lib/fcitx5/libcommit.so" ]]; then
