@@ -53,6 +53,40 @@ private enum Status {
     case working(String), warning(String)
 }
 
+private struct PasteTarget {
+    let pid: pid_t
+    private let field: AXUIElement
+    private let window: AXUIElement?
+
+    static func capture(pid: pid_t) -> PasteTarget? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        func element(_ attribute: String) -> AXUIElement? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(app, attribute as CFString, &value) == .success,
+                  let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+            return (value as! AXUIElement)
+        }
+        guard let field = element(kAXFocusedUIElementAttribute) else { return nil }
+        AXUIElementSetMessagingTimeout(field, 0.08)
+        var subrole: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(field, kAXSubroleAttribute as CFString, &subrole)
+        guard result == .success || result == .noValue || result == .attributeUnsupported,
+              (subrole as? String) != kAXSecureTextFieldSubrole else { return nil }
+        return PasteTarget(pid: pid, field: field, window: element(kAXFocusedWindowAttribute))
+    }
+
+    func matchesCurrentFocus() -> Bool {
+        guard let current = Self.capture(pid: pid), CFEqual(field, current.field),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+        switch (window, current.window) {
+        case let (original?, now?): return CFEqual(original, now)
+        case (nil, nil): return true
+        default: return false
+        }
+    }
+}
+
 private final class DictateApp: NSObject, NSApplicationDelegate {
     private static let accessibilityHint = "Allow Dictate in Accessibility. If already allowed, quit and reopen Dictate."
     private var statusItem: NSStatusItem!
@@ -66,7 +100,7 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
     private var fnDown = false
     private var fnRecording = false
     private let queue = DispatchQueue(label: "dictate.socket")
-    private var target: pid_t?
+    private var target: PasteTarget?
     private var busy = false
     private var restoringClipboard = false
     private var daemon: Process?
@@ -361,8 +395,12 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
             return false
         }
         guard AXIsProcessTrusted() else { show(.warning(Self.accessibilityHint)); return false }
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
-        target = pid
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let destination = PasteTarget.capture(pid: pid) else {
+            show(.warning("Focus a non-secure input field and try again"))
+            return false
+        }
+        target = destination
         logEvent("Recording requested")
         show(.listening)
         queue.async {
@@ -414,9 +452,9 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
         finish()
     }
 
-    private func paste(_ text: String, into pid: pid_t) {
+    private func paste(_ text: String, into target: PasteTarget) {
         guard !text.isEmpty else { finish(); return }
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid else {
             skipPaste("target app changed")
             return
         }
@@ -443,8 +481,8 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
             }
             saved.append(copy)
         }
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
-            skipPaste("target app changed")
+        guard target.matchesCurrentFocus() else {
+            skipPaste("target app, window or field changed")
             return
         }
         guard board.changeCount == originalChange else {
@@ -461,8 +499,8 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
         restoringClipboard = true
         down.flags = .maskCommand
         up.flags = .maskCommand
-        down.postToPid(pid)
-        up.postToPid(pid)
+        down.postToPid(target.pid)
+        up.postToPid(target.pid)
         logEvent("Paste shortcut sent")
         // Paste events are asynchronous; macOS provides no acknowledgement that the app read the clipboard.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {

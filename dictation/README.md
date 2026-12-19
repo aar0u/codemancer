@@ -18,9 +18,9 @@ bash dictation/macos/install.sh
 2. 在「键盘」设置中把单按 `Fn/🌐` 的动作设为「不执行任何操作」。授权后可在菜单重试 `Enable Fn`。如果系统设置已允许 Dictate，但悬停仍提示授权或 `Fn` 不可用，请退出并重开 Dictate，不用重复授权。
 3. 按住 `Fn` 说话，松开上屏。检测到 `Fn` 组合键时会丢弃录音，不拦截按键。可在菜单关闭 `Fn`，改用 `Option+Space`；显示 `⌥Space unavailable` 时，检查 Raycast 等应用是否占用。
 
-菜单栏橙点表示录音、蓝点表示处理、红点表示出错。切换应用导致取消上屏，或复制了新内容导致跳过剪贴板恢复，只记日志，不亮红点。悬停可看状态。`Restart Recognition` 可以恢复卡住的后台，但不能防止音频库再次死锁。`Open Log` 会打开 `~/Library/Logs/Dictate.log`，其中包含带时间的菜单栏报警、录音和上屏事件，不含转写文字或剪贴板内容。
+菜单栏橙点表示录音、蓝点表示处理、红点表示出错。切换应用、窗口或输入框导致取消上屏，或复制了新内容导致跳过剪贴板恢复，只记日志，不亮红点。悬停可看状态。`Restart Recognition` 可以恢复卡住的后台，但不能防止音频库再次死锁。`Open Log` 会打开 `~/Library/Logs/Dictate.log`，其中包含带时间的菜单栏报警、录音和上屏事件，不含转写文字或剪贴板内容。
 
-macOS 只使用本地 SenseVoice，忽略云端 API 密钥，不记录转写。切换应用会取消上屏。剪贴板会暂存听写文字约半秒，剪贴板历史工具可能保留它。需要随登录启动时，在系统「登录项」中添加 Dictate。
+macOS 只使用本地 SenseVoice，忽略云端 API 密钥，不记录转写。Dictate 用辅助功能核对输入焦点，不读取输入框内容。无法确认焦点时不会录音或上屏，也不会在系统标记的安全输入框里开始录音。剪贴板会暂存听写文字约半秒，剪贴板历史工具可能保留它。需要随登录启动时，在系统「登录项」中添加 Dictate。
 
 安装器打包含 [#1175](https://github.com/PortAudio/portaudio/pull/1175) 修复的 PortAudio，不需要 Homebrew。若要跳过源码下载，把 `DICTATE_PORTAUDIO_SOURCE` 指向包含 `1ca0eeedb678` 的本地 Git 仓库。启动日志会显示实际加载的库。
 
