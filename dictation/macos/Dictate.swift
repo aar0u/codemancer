@@ -53,9 +53,101 @@ private enum Status {
     case working(String), warning(String)
 }
 
+private enum SharedStatus: String {
+    case ready
+    case openingMicrophone = "opening_microphone"
+    case recording, recognizing
+    case noText = "no_text"
+    case noTarget = "no_target"
+    case pasteSkipped = "paste_skipped"
+}
+
+private enum RecognitionEngine: String, CaseIterable {
+    case qwen, senseVoice
+
+    var title: String { self == .qwen ? "Qwen3-ASR" : "SenseVoice" }
+}
+
+private final class DictationHUD {
+    private static let height: CGFloat = 34
+    private static let padding: CGFloat = 13
+    private static let gap: CGFloat = 8
+    private static let dotSize: CGFloat = 7
+    private static var chromeWidth: CGFloat { padding * 2 + dotSize + gap }
+    private let panel: NSPanel
+    private let label = NSTextField(labelWithString: "")
+    private let indicator = NSView()
+    private var dismissal: Timer?
+
+    init() {
+        let frame = NSRect(x: 0, y: 0, width: Self.chromeWidth, height: Self.height)
+        panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.animationBehavior = .none
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+
+        let background = NSVisualEffectView(frame: frame)
+        background.material = .hudWindow
+        background.blendingMode = .behindWindow
+        background.state = .active
+        background.wantsLayer = true
+        background.layer?.cornerRadius = 12
+        background.layer?.masksToBounds = true
+
+        indicator.wantsLayer = true
+        indicator.layer?.cornerRadius = Self.dotSize / 2
+        indicator.translatesAutoresizingMaskIntoConstraints = false
+        label.font = .systemFont(ofSize: 14, weight: .medium)
+        label.lineBreakMode = .byTruncatingTail
+        label.translatesAutoresizingMaskIntoConstraints = false
+        background.addSubview(indicator)
+        background.addSubview(label)
+        NSLayoutConstraint.activate([
+            indicator.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: Self.padding),
+            indicator.widthAnchor.constraint(equalToConstant: Self.dotSize),
+            indicator.heightAnchor.constraint(equalToConstant: Self.dotSize),
+            indicator.centerYAnchor.constraint(equalTo: background.centerYAnchor),
+            label.leadingAnchor.constraint(equalTo: indicator.trailingAnchor, constant: Self.gap),
+            label.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -Self.padding),
+            label.centerYAnchor.constraint(equalTo: indicator.centerYAnchor),
+        ])
+        panel.contentView = background
+    }
+
+    func show(_ title: String, color: NSColor, duration: TimeInterval? = nil) {
+        dismissal?.invalidate()
+        dismissal = nil
+        label.stringValue = title
+        indicator.layer?.backgroundColor = color.cgColor
+        let visible = panel.isVisible
+        let mouse = NSEvent.mouseLocation
+        let screen = (visible ? panel.screen : nil) ?? NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
+        guard let area = screen?.visibleFrame else { return }
+        let width = min(ceil(label.intrinsicContentSize.width) + Self.chromeWidth, 280, area.width - 32)
+        let frame = NSRect(x: (area.midX - width / 2).rounded(), y: area.minY + 56, width: width, height: Self.height)
+        panel.setFrame(frame, display: visible)
+        if !visible { panel.orderFrontRegardless() }
+        if let duration {
+            dismissal = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+                self?.hide()
+            }
+        }
+    }
+
+    func hide() {
+        dismissal?.invalidate()
+        dismissal = nil
+        panel.orderOut(nil)
+    }
+}
+
 private struct PasteTarget {
     let pid: pid_t
-    private let field: AXUIElement
     private let window: AXUIElement?
 
     static func capture(pid: pid_t) -> PasteTarget? {
@@ -67,17 +159,17 @@ private struct PasteTarget {
                   let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
             return (value as! AXUIElement)
         }
-        guard let field = element(kAXFocusedUIElementAttribute) else { return nil }
-        AXUIElementSetMessagingTimeout(field, 0.08)
-        var subrole: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(field, kAXSubroleAttribute as CFString, &subrole)
-        guard result == .success || result == .noValue || result == .attributeUnsupported,
-              (subrole as? String) != kAXSecureTextFieldSubrole else { return nil }
-        return PasteTarget(pid: pid, field: field, window: element(kAXFocusedWindowAttribute))
+        if let field = element(kAXFocusedUIElementAttribute) {
+            AXUIElementSetMessagingTimeout(field, 0.08)
+            var subrole: CFTypeRef?
+            if AXUIElementCopyAttributeValue(field, kAXSubroleAttribute as CFString, &subrole) == .success,
+               (subrole as? String) == kAXSecureTextFieldSubrole { return nil }
+        }
+        return PasteTarget(pid: pid, window: element(kAXFocusedWindowAttribute))
     }
 
-    func matchesCurrentFocus() -> Bool {
-        guard let current = Self.capture(pid: pid), CFEqual(field, current.field),
+    func canPasteToCurrentWindow() -> Bool {
+        guard let current = Self.capture(pid: pid),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
         switch (window, current.window) {
         case let (original?, now?): return CFEqual(original, now)
@@ -87,9 +179,10 @@ private struct PasteTarget {
     }
 }
 
-private final class DictateApp: NSObject, NSApplicationDelegate {
+private final class DictateApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private static let accessibilityHint = "Allow Dictate in Accessibility. If already allowed, quit and reopen Dictate."
     private var statusItem: NSStatusItem!
+    private lazy var hud = DictationHUD()
     private lazy var appIcon = Bundle.main.url(forResource: "Dictate", withExtension: "icns")
         .flatMap { NSImage(contentsOf: $0) } ?? NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
     private var hotKey: EventHotKeyRef?
@@ -106,8 +199,25 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
     private var daemon: Process?
     private var daemonReady = false
     private var restartOnExit = false
+    private let qwenInstalled = Bundle.main.object(forInfoDictionaryKey: "DictateHasQwen") as? Bool ?? false
+    private var selectedEngine: RecognitionEngine {
+        guard qwenInstalled else { return .senseVoice }
+        return UserDefaults.standard.string(forKey: "RecognitionEngine")
+            .flatMap(RecognitionEngine.init(rawValue:)) ?? .qwen
+    }
+    private var canSwitchEngine: Bool { target == nil && !busy && !restartOnExit }
     private let logURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/Dictate.log")
+    private lazy var statusMessages: [String: String] = {
+        if let script = Bundle.main.object(forInfoDictionaryKey: "DictateScript") as? String {
+            let url = URL(fileURLWithPath: script).deletingLastPathComponent().appendingPathComponent("status-text.json")
+            if let data = try? Data(contentsOf: url), let messages = try? JSONDecoder().decode([String: String].self, from: data) {
+                return messages
+            }
+        }
+        self.logEvent("Shared status text unavailable")
+        return [:]
+    }()
     private let logTimestamp: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -122,6 +232,15 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
         fnItem = menu.addItem(withTitle: "Enable Fn Push-to-Talk", action: #selector(toggleFn), keyEquivalent: "")
         fnItem.target = self
         let fallback = menu.addItem(withTitle: "Hold ⌥Space to dictate", action: nil, keyEquivalent: "")
+        if qwenInstalled {
+            let engines = NSMenu()
+            for engine in RecognitionEngine.allCases {
+                let item = engines.addItem(withTitle: engine.title, action: #selector(selectEngine(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = engine.rawValue
+            }
+            menu.addItem(withTitle: "Recognition Engine", action: nil, keyEquivalent: "").submenu = engines
+        }
         menu.addItem(.separator())
         let permission = menu.addItem(withTitle: "Request Accessibility Access", action: #selector(requestAccess), keyEquivalent: "")
         permission.target = self
@@ -150,6 +269,22 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
                 else { self.show(.warning("Allow microphone access")) }
             }
         }
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(selectEngine(_:)) {
+            item.state = (item.representedObject as? String) == selectedEngine.rawValue ? .on : .off
+            return canSwitchEngine
+        }
+        return true
+    }
+
+    @objc private func selectEngine(_ item: NSMenuItem) {
+        guard qwenInstalled, canSwitchEngine, let value = item.representedObject as? String,
+              let engine = RecognitionEngine(rawValue: value), engine != selectedEngine else { return }
+        UserDefaults.standard.set(engine.rawValue, forKey: "RecognitionEngine")
+        logEvent("Selected engine: \(engine.title)")
+        restartRecognition()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -219,6 +354,7 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
     @objc private func restartRecognition() {
         guard !restartOnExit else { return }
         logEvent("Restarting recognition")
+        hud.show("Restarting recognition", color: .systemBlue, duration: 2)
         resetRecognition()
         if let daemon {
             restartOnExit = true
@@ -255,7 +391,7 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
         }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: python)
-        process.arguments = [script]
+        process.arguments = [script, selectedEngine == .qwen ? "--qwen" : "--sensevoice"]
         let app = ProcessInfo.processInfo
         var environment = app.environment
         environment["DICTATE_OWNER_PID"] = String(app.processIdentifier)
@@ -273,12 +409,18 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
                 guard let self, self.daemon === process else { return }
                 // Retry a daemon that had been ready, but do not loop on startup failures.
                 let restart = self.daemonReady || self.restartOnExit
+                let wasActive = self.target != nil || self.busy || self.restartOnExit
                 self.logEvent("Backend \(process.processIdentifier) exited (\(process.terminationReason), status \(process.terminationStatus)); restart=\(restart)")
                 self.daemon = nil
                 self.restartOnExit = false
                 self.resetRecognition()
-                if restart { self.startDaemon() }
-                else { self.show(.warning("Stopped; see log")) }
+                if restart {
+                    if wasActive { self.hud.show("Restarting recognition", color: .systemBlue, duration: 2) }
+                    self.startDaemon()
+                } else {
+                    self.hud.hide()
+                    self.show(.warning("Stopped; see log"))
+                }
             }
         }
         do {
@@ -289,7 +431,7 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
             try process.run()
             daemon = process
             logEvent("Backend \(process.processIdentifier) launched")
-            show(.working("Starting"))
+            show(.working("Loading \(selectedEngine.title)"))
             waitForDaemon(process)
         } catch {
             logEvent("Backend launch failed: \(error.localizedDescription)")
@@ -351,11 +493,16 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
         return .idle
     }
 
-    private func show(_ status: Status) {
+    private func statusText(_ status: SharedStatus) -> String {
+        statusMessages[status.rawValue] ?? status.rawValue.replacingOccurrences(of: "_", with: " ")
+    }
+
+    private func show(_ status: Status, showHUD: Bool = false) {
         let appearance: (badge: NSColor?, detail: String)
         switch status {
-        case .idle: appearance = (nil, "Ready")
-        case .listening: appearance = (.systemOrange, "Listening")
+        case .idle:
+            appearance = (nil, statusText(.ready).replacingOccurrences(of: "{engine}", with: selectedEngine.title))
+        case .listening: appearance = (.systemOrange, statusText(.recording))
         case .working(let message): appearance = (.systemBlue, message)
         case .warning(let message):
             logEvent("Warning: \(message)")
@@ -379,6 +526,9 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
         statusItem.button?.image = image
         statusItem.button?.toolTip = label
         statusItem.button?.setAccessibilityLabel(label)
+        if showHUD, let badge = appearance.badge {
+            hud.show(appearance.detail, color: badge)
+        }
     }
 
     func pressFallback() {
@@ -392,21 +542,40 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
     private func press() -> Bool {
         guard daemonReady, !busy, target == nil, let process = daemon else {
             logEvent("Recording request ignored (ready=\(daemonReady), busy=\(busy), recording=\(target != nil))")
+            if !daemonReady, daemon != nil, !restartOnExit {
+                hud.show("Loading \(selectedEngine.title)", color: .systemBlue, duration: 2)
+            }
             return false
         }
-        guard AXIsProcessTrusted() else { show(.warning(Self.accessibilityHint)); return false }
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
-              let destination = PasteTarget.capture(pid: pid) else {
-            show(.warning("Focus a non-secure input field and try again"))
+        guard AXIsProcessTrusted() else {
+            show(.warning(Self.accessibilityHint))
+            hud.show("Allow Accessibility", color: .systemRed, duration: 2)
+            return false
+        }
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+            logEvent("Recording skipped: no foreground app")
+            show(idleStatus)
+            hud.show(statusText(.noTarget), color: .secondaryLabelColor, duration: 2)
+            return false
+        }
+        guard let destination = PasteTarget.capture(pid: pid) else {
+            logEvent("Recording skipped: secure input")
+            show(idleStatus)
+            hud.show("Select a non-secure text field", color: .secondaryLabelColor, duration: 2)
             return false
         }
         target = destination
         logEvent("Recording requested")
-        show(.listening)
+        show(.working(statusText(.openingMicrophone)), showHUD: true)
         queue.async {
             guard process.isRunning else { return }
-            do { _ = try request("start mac") }
-            catch {
+            do {
+                _ = try request("start mac")
+                DispatchQueue.main.async {
+                    guard self.daemon === process, process.isRunning, self.target != nil else { return }
+                    self.show(.listening, showHUD: true)
+                }
+            } catch {
                 DispatchQueue.main.async { self.requestFailed("start", error: error, process: process) }
             }
         }
@@ -419,14 +588,24 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
         busy = true
         let action = discard ? "cancel" : "stop"
         logEvent("Recording \(action) requested")
-        if !discard { show(.working("Recognizing")) }
+        if discard {
+            hud.hide()
+        } else {
+            show(.working(statusText(.recognizing)), showHUD: true)
+        }
         queue.async {
             guard process.isRunning else { return }
             do {
                 let text = try request("\(action) mac")
                 DispatchQueue.main.async {
                     guard self.daemon === process, !self.restartOnExit else { return }
-                    if !discard && text.isEmpty { self.logEvent("Backend returned no text") }
+                    if discard { self.finish(); return }
+                    if text.isEmpty {
+                        self.logEvent("Backend returned no text")
+                        self.finish()
+                        self.hud.show(self.statusText(.noText), color: .secondaryLabelColor, duration: 1.2)
+                        return
+                    }
                     self.paste(text, into: target)
                 }
             } catch {
@@ -444,18 +623,22 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
 
     private func finish(_ status: Status? = nil) {
         busy = false
+        hud.hide()
         if daemonReady { show(status ?? idleStatus) }
+        if case .some(.warning(_)) = status {
+            hud.show("Could not paste; see menu bar", color: .systemRed, duration: 2)
+        }
     }
 
-    private func skipPaste(_ reason: String) {
+    private func skipPaste(_ reason: String, status: SharedStatus? = nil) {
         logEvent("Paste skipped: \(reason)")
         finish()
+        if let status { hud.show(statusText(status), color: .secondaryLabelColor, duration: 1.2) }
     }
 
     private func paste(_ text: String, into target: PasteTarget) {
-        guard !text.isEmpty else { finish(); return }
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid else {
-            skipPaste("target app changed")
+            skipPaste("target app changed", status: .pasteSkipped)
             return
         }
         guard AXIsProcessTrusted() else {
@@ -481,8 +664,8 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
             }
             saved.append(copy)
         }
-        guard target.matchesCurrentFocus() else {
-            skipPaste("target app, window or field changed")
+        guard target.canPasteToCurrentWindow() else {
+            skipPaste("target app or window changed, or input is secure", status: .pasteSkipped)
             return
         }
         guard board.changeCount == originalChange else {
@@ -502,6 +685,7 @@ private final class DictateApp: NSObject, NSApplicationDelegate {
         down.postToPid(target.pid)
         up.postToPid(target.pid)
         logEvent("Paste shortcut sent")
+        hud.hide()
         // Paste events are asynchronous; macOS provides no acknowledgement that the app read the clipboard.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             self.restoringClipboard = false

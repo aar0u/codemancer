@@ -1,0 +1,9 @@
+{
+  "ready": "Ready: {engine}",
+  "opening_microphone": "Opening microphone",
+  "recording": "Recording",
+  "recognizing": "Recognizing",
+  "no_text": "No text recognized",
+  "no_target": "No active window; recording skipped",
+  "paste_skipped": "Target window not confirmed; paste skipped"
+}

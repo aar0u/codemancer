@@ -16,6 +16,17 @@ model_dir=${SENSEVOICE_MODEL_DIR:-}
 if [[ -n "$model_dir" && "$model_dir" != /* ]]; then
     model_dir="$PWD/$model_dir"
 fi
+
+if (( $# > 1 )) || [[ $# == 1 && ${1:-} != --sensevoice ]]; then
+    echo 'Usage: bash dictation/macos/install.sh [--sensevoice]' >&2
+    exit 1
+fi
+arch=$(uname -m)
+use_qwen=false
+if [[ "$arch" == arm64 && $# == 0 ]]; then
+    use_qwen=true
+fi
+
 # Install dependencies in the shell so they use its proxy and Python settings, not Finder's.
 mkdir -p "$support_dir"
 if ! "$python" -I -c 'import sys' >/dev/null 2>&1; then
@@ -26,15 +37,21 @@ if ! "$python" -I -c 'import sys' >/dev/null 2>&1; then
     UV_PYTHON_INSTALL_DIR="$support_dir/python" "$uv_path" "${venv_args[@]}" "$venv"
 fi
 pip_args=(pip install --python "$python" --requirements "$daemon_script")
+if [[ "$use_qwen" == true ]]; then
+    pip_args+=(mlx-qwen3-asr==0.4.4)
+fi
 wheelhouse="$HOME/Library/Caches/Dictate/wheels"
 if [[ -d "$wheelhouse" ]]; then
     pip_args+=(--find-links "$wheelhouse")
 fi
 "$uv_path" "${pip_args[@]}"
+if [[ "$use_qwen" == true ]]; then
+    "$python" "$(dirname "$daemon_script")/qwen_model.py"
+fi
 
 # PortAudio 19.7.0 deadlocks in CoreAudio when stopping a recording (#1175).
 portaudio_revision=1ca0eeedb678c3cca80f3306c474d69a7a4b5278
-portaudio_cache="$HOME/Library/Caches/Dictate/portaudio/$portaudio_revision-$(uname -m)"
+portaudio_cache="$HOME/Library/Caches/Dictate/portaudio/$portaudio_revision-$arch"
 portaudio_lib="$portaudio_cache/libportaudio.dylib"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/dictate-build.XXXXXXXX")
 cache_stage=
@@ -83,6 +100,9 @@ plutil -insert DictatePython -string "$python" "$plist"
 plutil -insert DictateScript -string "$daemon_script" "$plist"
 if [[ -n "$model_dir" ]]; then
     plutil -insert DictateModelDir -string "$model_dir" "$plist"
+fi
+if [[ "$use_qwen" == true ]]; then
+    plutil -insert DictateHasQwen -bool true "$plist"
 fi
 
 icon_png="$script_dir/Dictate.png"
